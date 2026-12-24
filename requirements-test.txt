@@ -8,4 +8,7 @@ pytest-homeassistant-custom-component==0.13.357
 # Notes Vault depends on `frontend`, whose Python package the fixtures above leave out.
 # Keep it at the version the pinned Home Assistant's frontend manifest asks for.
 home-assistant-frontend==20260729.7
+# The fixtures patch this library but don't pin it, and newer majors moved what they
+# patch, which fails every test. Keep it at the pinned Home Assistant's constraint.
+habluetooth==6.26.5
 ruff
