@@ -207,6 +207,10 @@
           "description": "Only list templates for entities, devices or areas."
         }
       }
+    },
+    "create_upload": {
+      "name": "Create upload link",
+      "description": "Returns a link that adds one picture to the vault's Attachments folder. Send the picture to it as a multipart POST with the field `file`. The link works once, for 10 minutes, without a login. The answer has the `embed` to put in a note."
     }
   },
   "exceptions": {
@@ -236,6 +240,9 @@
     },
     "locked_folder": {
       "message": "{path} holds the generated notes and can't be deleted. Change where they go in the integration's options instead."
+    },
+    "no_url": {
+      "message": "Home Assistant doesn't know its own address. Set one in Settings > System > Network."
     }
   }
 }

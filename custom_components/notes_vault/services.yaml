@@ -82,6 +82,8 @@ write_file:
       selector:
         boolean:
 
+create_upload:
+
 delete_file:
   fields:
     path:

@@ -463,6 +463,8 @@ class NotesVault:
         #: Keys the picture URLs handed to the frontend, so a picture can only be
         #: fetched through a note the viewer was allowed to read.
         self.image_key = secrets.token_bytes(32)
+        #: Upload links waiting for their picture, and when each stops working.
+        self.upload_tickets: dict[str, float] = {}
         self._unsubs: list[Callable[[], None]] = []
         self._debouncer: Debouncer | None = None
         self._index_debouncer: Debouncer | None = None

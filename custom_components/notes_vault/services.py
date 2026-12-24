@@ -20,9 +20,11 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.service import async_register_admin_service
 
 from .const import DOMAIN
+from .images import TICKET_LIFETIME, async_create_ticket
 from .manager import LockedFolderError, NotesVault, loaded_manager
 from .vault import MARKDOWN_SUFFIX, ConflictError, InvalidPathError, NotFoundError
 
@@ -239,6 +241,22 @@ def async_setup_services(hass: HomeAssistant) -> None:
             result["link"] = "[[" + result["path"].removesuffix(MARKDOWN_SUFFIX) + "]]"
         return {"results": results}
 
+    async def create_upload(call: ServiceCall) -> ServiceResponse:
+        manager = _manager(hass)
+        try:
+            # Whoever asks is usually an assistant outside the house.
+            base = get_url(hass, prefer_external=True)
+        except NoURLAvailableError as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="no_url"
+            ) from err
+        return {
+            "url": base + async_create_ticket(manager),
+            "method": "POST",
+            "field": "file",
+            "expires_in": int(TICKET_LIFETIME.total_seconds()),
+        }
+
     async def sync(call: ServiceCall) -> ServiceResponse:
         stats = await _manager(hass).async_rescan()
         return dict(stats) if call.return_response else None
@@ -256,6 +274,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
         ("delete_file", delete_file, DELETE_FILE_SCHEMA, SupportsResponse.NONE),
         ("list_files", list_files, LIST_FILES_SCHEMA, only),
         ("search", search, SEARCH_SCHEMA, only),
+        ("create_upload", create_upload, vol.Schema({}), only),
         ("sync", sync, vol.Schema({}), optional),
     ):
         async_register_admin_service(hass, DOMAIN, name, func, schema, response)

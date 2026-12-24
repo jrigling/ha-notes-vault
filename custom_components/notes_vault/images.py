@@ -3,6 +3,10 @@
 Administrators add pictures with an upload, from the editor's photo button or by
 pasting or dropping one in. Uploads go to one attachments folder, like Obsidian's.
 
+An assistant can't put a picture in an action call, so the `create_upload` action
+gives it a link to send one picture to. The link is the whole credential: it works
+once, for a few minutes, and can only add a picture, so no token has to be shared.
+
 A browser can't put Home Assistant's token on an `<img>`, so each picture gets a
 signed URL, the way camera snapshots do. The URLs are handed out only alongside a
 note the viewer may read, and carry a key that only Notes Vault can make, so
@@ -15,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import mimetypes
+import secrets
 from datetime import timedelta
 from urllib.parse import quote, unquote
 
@@ -36,6 +41,9 @@ KEY_PARAM = "k"
 ATTACHMENTS_FOLDER = "Attachments"
 #: Upper bound for one upload. The editor shrinks photos to a few hundred KB first.
 MAX_UPLOAD = 25 * 1024 * 1024
+
+#: How long a link from `create_upload` waits for its picture.
+TICKET_LIFETIME = timedelta(minutes=10)
 
 #: What an upload has to start with to be the picture its name says.
 _MAGIC = (
@@ -134,6 +142,60 @@ def _free_path(manager: NotesVault, stem: str, suffix: str) -> str:
     return f"{ATTACHMENTS_FOLDER}/{candidate}"
 
 
+@callback
+def async_create_ticket(manager: NotesVault) -> str:
+    """Return the path of a link that takes one picture, once."""
+    now = manager.hass.loop.time()
+    # Links nobody used are dropped here, so they can't pile up.
+    for ticket, expires in list(manager.upload_tickets.items()):
+        if expires <= now:
+            del manager.upload_tickets[ticket]
+    ticket = secrets.token_urlsafe(32)
+    manager.upload_tickets[ticket] = now + TICKET_LIFETIME.total_seconds()
+    return f"{UPLOAD_URL}/{ticket}"
+
+
+class _RefusedError(Exception):
+    """An upload that can't be stored, with the status and reason to answer."""
+
+    def __init__(self, status: int, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+async def _store_upload(manager: NotesVault, request: web.Request) -> str:
+    """Take a multipart `file`, check it's a picture, and return where it's stored."""
+    hass = manager.hass
+    try:
+        reader = await request.multipart()
+    except (AssertionError, ValueError) as err:
+        raise _RefusedError(400, "Expected a multipart upload") from err
+    field = await reader.next()
+    while field is not None and getattr(field, "name", None) != "file":
+        field = await reader.next()
+    if field is None:
+        raise _RefusedError(400, "No file in the upload")
+
+    data = bytearray()
+    while chunk := await field.read_chunk(64 * 1024):
+        data.extend(chunk)
+        if len(data) > MAX_UPLOAD:
+            raise _RefusedError(413, "That picture is too large")
+    suffix = _picture_suffix(bytes(data[:16]))
+    if suffix is None:
+        raise _RefusedError(415, "That isn't a JPEG, PNG, GIF or WebP picture")
+    # The name comes from the client: keep only what's safe as a file name.
+    # Some clients percent-encode it.
+    raw = unquote(field.filename or "Picture").replace("\\", "/").rsplit("/", 1)[-1]
+    stem = safe_name(raw.rsplit(".", 1)[0] if "." in raw else raw)
+
+    async with manager.lock:
+        path = await hass.async_add_executor_job(_free_path, manager, stem, suffix)
+        await hass.async_add_executor_job(manager.vault.write_bytes, path, data)
+    return path
+
+
 class NotesVaultUploadView(HomeAssistantView):
     """Save one uploaded picture in the attachments folder."""
 
@@ -159,37 +221,42 @@ class NotesVaultUploadView(HomeAssistantView):
                 status=403, text="Adding pictures needs an administrator"
             )
         try:
-            reader = await request.multipart()
-        except (AssertionError, ValueError):
-            return web.Response(status=400, text="Expected a multipart upload")
-        field = await reader.next()
-        while field is not None and getattr(field, "name", None) != "file":
-            field = await reader.next()
-        if field is None:
-            return web.Response(status=400, text="No file in the upload")
-
-        data = bytearray()
-        while chunk := await field.read_chunk(64 * 1024):
-            data.extend(chunk)
-            if len(data) > MAX_UPLOAD:
-                return web.Response(status=413, text="That picture is too large")
-        suffix = _picture_suffix(bytes(data[:16]))
-        if suffix is None:
-            return web.Response(
-                status=415, text="That isn't a JPEG, PNG, GIF or WebP picture"
-            )
-        # The name comes from the client: keep only what's safe as a file name.
-        # Some clients percent-encode it.
-        raw = unquote(field.filename or "Picture").replace("\\", "/").rsplit("/", 1)[-1]
-        stem = safe_name(raw.rsplit(".", 1)[0] if "." in raw else raw)
-
-        async with manager.lock:
-            path = await self.hass.async_add_executor_job(
-                _free_path, manager, stem, suffix
-            )
-            await self.hass.async_add_executor_job(
-                manager.vault.write_bytes, path, data
-            )
+            path = await _store_upload(manager, request)
+        except _RefusedError as err:
+            return web.Response(status=err.status, text=err.reason)
         name = path.rsplit("/", 1)[-1]
         url = async_image_urls(self.hass, manager, {name: path})[name]
         return self.json({"name": name, "path": path, "url": url}, status_code=201)
+
+
+class NotesVaultTicketView(HomeAssistantView):
+    """Save the one picture a link from `create_upload` is for."""
+
+    url = UPLOAD_URL + "/{ticket}"
+    name = "api:notes_vault:upload_ticket"
+    # The ticket in the URL is the authentication.
+    requires_auth = False
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        """Look the vault up per request, like the other views."""
+        self.hass = hass
+
+    async def post(self, request: web.Request, ticket: str) -> web.Response:
+        """Store the picture and return its vault `path` and the `embed` for a note."""
+        manager = loaded_manager(self.hass)
+        if manager is None:
+            return web.Response(status=404)
+        # Taken before anything is read, so a link can't be used twice at once.
+        expires = manager.upload_tickets.pop(ticket, None)
+        if expires is None or expires <= self.hass.loop.time():
+            return web.Response(
+                status=403, text="This upload link was used, has expired or never was"
+            )
+        try:
+            path = await _store_upload(manager, request)
+        except _RefusedError as err:
+            return web.Response(status=err.status, text=err.reason)
+        name = path.rsplit("/", 1)[-1]
+        return self.json(
+            {"name": name, "path": path, "embed": f"![[{name}]]"}, status_code=201
+        )

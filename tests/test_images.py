@@ -6,7 +6,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
-from homeassistant.core import HomeAssistant
+import pytest
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import Unauthorized
 
 from custom_components.notes_vault.manager import NotesVault
 
@@ -188,3 +190,77 @@ async def test_upload_refuses_what_isnt_a_picture(
     resp = await user.post("/api/notes_vault/upload", data=_form(JPEG, "x.jpg"))
     assert resp.status == 403
     assert not (vault_dir / "Attachments").exists()
+
+
+async def _new_link(hass: HomeAssistant) -> str:
+    """Ask for an upload link and return its path."""
+    hass.config.external_url = "https://ha.example.org"
+    result = await hass.services.async_call(
+        "notes_vault", "create_upload", {}, blocking=True, return_response=True
+    )
+    assert result["url"].startswith("https://ha.example.org/api/notes_vault/upload/")
+    return urlsplit(result["url"]).path
+
+
+def _form(data: bytes = PNG, filename: str = "valve box.png") -> aiohttp.FormData:
+    form = aiohttp.FormData()
+    form.add_field("file", data, filename=filename)
+    return form
+
+
+async def test_upload_link_takes_one_picture_without_login(
+    hass: HomeAssistant, manager: NotesVault, vault_dir: Path, hass_client_no_auth
+) -> None:
+    """The link alone is enough, once: the second picture is refused."""
+    client = await hass_client_no_auth()
+    link = await _new_link(hass)
+
+    resp = await client.post(link, data=_form())
+    assert resp.status == 201
+    assert await resp.json() == {
+        "name": "valve box.png",
+        "path": "Attachments/valve box.png",
+        "embed": "![[valve box.png]]",
+    }
+    assert (vault_dir / "Attachments/valve box.png").read_bytes() == PNG
+
+    assert (await client.post(link, data=_form())).status == 403
+    assert len(list((vault_dir / "Attachments").iterdir())) == 1
+
+
+async def test_upload_link_refuses_the_rest(
+    hass: HomeAssistant, manager: NotesVault, vault_dir: Path, hass_client_no_auth
+) -> None:
+    """Made-up and expired links, and files that aren't pictures, store nothing."""
+    client = await hass_client_no_auth()
+    made_up = "/api/notes_vault/upload/made-up"
+    assert (await client.post(made_up, data=_form())).status == 403
+
+    expired = await _new_link(hass)
+    for ticket in manager.upload_tickets:
+        manager.upload_tickets[ticket] = hass.loop.time() - 1
+    assert (await client.post(expired, data=_form())).status == 403
+
+    link = await _new_link(hass)
+    resp = await client.post(link, data=_form(b"<script>", "evil.png"))
+    assert resp.status == 415
+    assert not (vault_dir / "Attachments").exists()
+
+    # A link doesn't open the login-only upload next to it.
+    assert (await client.post("/api/notes_vault/upload", data=_form())).status == 401
+
+
+async def test_upload_link_needs_an_administrator(
+    hass: HomeAssistant, manager: NotesVault, hass_read_only_user
+) -> None:
+    """Someone who can't write files can't get a link that does."""
+    with pytest.raises(Unauthorized):
+        await hass.services.async_call(
+            "notes_vault",
+            "create_upload",
+            {},
+            blocking=True,
+            return_response=True,
+            context=Context(user_id=hass_read_only_user.id),
+        )
+    assert not manager.upload_tickets
