@@ -133,6 +133,20 @@ const haHref = (ha) => {
 
 const isPdf = (target) => /\.pdf$/i.test(target.split("#")[0].trim());
 
+/**
+ * Open a PDF in its own tab. The Android app can't show one, and may only download it,
+ * unannounced. An `intent:` address has Android open it in the default browser instead.
+ */
+const openFile = (href) => {
+  if (!window.externalApp && !window.externalAppV2) {
+    window.open(href, "_blank", "noopener");
+    return;
+  }
+  const { host, protocol, pathname, search, hash } = new URL(href);
+  const scheme = protocol.replace(":", "");
+  location.href = `intent://${host}${pathname}${search}${hash}#Intent;scheme=${scheme};action=android.intent.action.VIEW;end`;
+};
+
 /** A PDF's URL, at the page the link asks for: `[[manual.pdf#page=3]]`. */
 const pdfUrl = (target, url) => {
   const page = /#(page=\d+)/.exec(target)?.[1];
@@ -733,7 +747,7 @@ class NotesVaultNote extends HTMLElement {
       // Left alone, Home Assistant would take it for one of its own pages.
       ev.preventDefault();
       ev.stopPropagation();
-      window.open(anchor.href, "_blank", "noopener");
+      openFile(anchor.href);
     } else if (href.startsWith("/config/") || href.startsWith(`${PANEL_PATH}?`)) {
       // Close the more-info dialog if the note is in one, then go.
       ev.preventDefault();
