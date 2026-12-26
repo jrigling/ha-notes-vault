@@ -19,7 +19,8 @@
 > - [#6](https://github.com/FezVrasta/ha-notes-vault/pull/6) by David Bebawy: devices are read the Home Assistant 2026.10 way, without the `config_entries` deprecation warning.
 > - **Pictures in notes.** Images already in the vault show in Home Assistant: on device and area pages, in more-info dialogs, in the Notes panel and in the editor. Both Obsidian embeds (`![[photo.jpg]]`, `![[photo.jpg|300]]`) and Markdown images (`![alt](Attachments/photo.jpg)`) work, resolved the way Obsidian resolves them. Each picture is served through a signed, expiring URL that's only handed out with a note the viewer may read.
 > - **Adding photos.** An *Add photo* button in the editor takes a new photo or picks one from the library on a phone, and pictures can be pasted or dropped in on a computer. Each is shrunk to 2048 px and re-encoded as JPEG in the browser before upload, which also strips the GPS position and other metadata, then saved to `Attachments/` and embedded where the cursor is. Administrators only.
-> - **Photos from an assistant.** The `create_upload` action returns a link that takes one picture, once, within 10 minutes, so an assistant can add photos to a project without holding a Home Assistant token. The assistant has to be able to reach Home Assistant's address.
+> - **PDFs.** A PDF in the vault opens in its own tab from any note that embeds or links it (`![[manual.pdf]]`, `[[manual.pdf#page=3|page 3]]`), through the same kind of signed URL. *Add PDF* in the editor uploads one, and they can be pasted or dropped in. Up to 25 MB each.
+> - **Files from an assistant.** The `create_upload` action returns a link that takes one picture or PDF, once, within 10 minutes, so an assistant can add files to a project without holding a Home Assistant token. The assistant has to be able to reach Home Assistant's address.
 >
 > These are meant to go upstream; once they do, this fork has no reason to exist.
 
@@ -115,7 +116,7 @@ The assistant needs a Home Assistant MCP server that can call actions with respo
 | `search` | Find notes containing every word of a query |
 | `get_template` / `list_templates` | The template that fits something, or all of them |
 | `read_file` / `write_file` / `delete_file` / `list_files` | Any file in the vault |
-| `create_upload` | A one-time link to add a picture to `Attachments/` |
+| `create_upload` | A one-time link to add a picture or PDF to `Attachments/` |
 | `sync` | Regenerate the notes now |
 
 `get_note`, `get_template` and `list_templates` work for every user; the rest need an administrator. Every write fires a `notes_vault_updated` event, so you can automate on an assistant writing something.

@@ -13,6 +13,7 @@ from homeassistant.exceptions import Unauthorized
 from custom_components.notes_vault.manager import NotesVault
 
 PNG = b"\x89PNG\r\n\x1a\nfake"
+PDF = b"%PDF-1.7\nfake"
 LAMP = "Home Assistant/Entities/light.kitchen_ceiling.md"
 
 
@@ -108,18 +109,18 @@ async def test_note_brings_signed_image_urls(
     ).status == 401
 
 
-async def test_only_pictures_are_served(
+async def test_only_pictures_and_pdfs_are_served(
     hass: HomeAssistant,
     manager: NotesVault,
     hass_ws_client,
     hass_client_no_auth,
     vault_dir: Path,
 ) -> None:
-    """A note embedding a non-picture gets no URL for it."""
-    _put(vault_dir, "doc.pdf", b"%PDF")
+    """A note embedding anything but a picture or PDF gets no URL for it."""
+    _put(vault_dir, "doc.html", b"<html>")
     ws = await hass_ws_client(hass)
     await ws.send_json_auto_id(
-        {"type": "notes_vault/set", "path": "Manuals.md", "note": "![[doc.pdf]]"}
+        {"type": "notes_vault/set", "path": "Manuals.md", "note": "![[doc.html]]"}
     )
     assert (await ws.receive_json())["result"]["images"] == {}
 
@@ -264,3 +265,48 @@ async def test_upload_link_needs_an_administrator(
             context=Context(user_id=hass_read_only_user.id),
         )
     assert not manager.upload_tickets
+
+
+async def test_pdfs_are_found_and_open_outside_the_sandbox(
+    hass: HomeAssistant,
+    manager: NotesVault,
+    vault_dir: Path,
+    hass_ws_client,
+    hass_client_no_auth,
+) -> None:
+    """Embedded and linked PDFs get a URL, and are only ever sent as PDFs."""
+    _put(vault_dir, "Attachments/Heat pump manual.pdf", PDF)
+    _put(vault_dir, "Attachments/plan.PDF", PDF)
+    _put(vault_dir, "Attachments/photo.png")
+    (vault_dir / "Forest.md").write_text(
+        "![[Heat pump manual.pdf#page=3]]\n[[plan.PDF|the plan]]\n"
+        "[[photo.png]] [[Missing.pdf]]\n"
+    )
+    ws = await hass_ws_client(hass)
+    await ws.send_json_auto_id({"type": "notes_vault/get", "path": "Forest.md"})
+    images = (await ws.receive_json())["result"]["images"]
+    assert set(images) == {"Heat pump manual.pdf", "plan.PDF"}
+
+    client = await hass_client_no_auth()
+    for url in images.values():
+        resp = await client.get(url)
+        assert resp.status == 200
+        assert resp.headers["Content-Type"] == "application/pdf"
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+        # Browsers won't show a PDF in a sandbox.
+        assert "Content-Security-Policy" not in resp.headers
+        assert await resp.read() == PDF
+
+
+async def test_upload_link_takes_a_pdf(
+    hass: HomeAssistant, manager: NotesVault, vault_dir: Path, hass_client_no_auth
+) -> None:
+    """A PDF is stored under its own name, and something renamed .pdf isn't."""
+    client = await hass_client_no_auth()
+    resp = await client.post(await _new_link(hass), data=_form(PDF, "Stand Map.pdf"))
+    assert resp.status == 201
+    assert (await resp.json())["embed"] == "![[Stand Map.pdf]]"
+    assert (vault_dir / "Attachments/Stand Map.pdf").read_bytes() == PDF
+
+    fake = _form(b"<html><script>", "Stand Map.pdf")
+    assert (await client.post(await _new_link(hass), data=fake)).status == 415

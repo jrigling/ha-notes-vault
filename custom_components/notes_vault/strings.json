@@ -210,7 +210,7 @@
     },
     "create_upload": {
       "name": "Create upload link",
-      "description": "Returns a link that adds one picture to the vault's Attachments folder. Send the picture to it as a multipart POST with the field `file`. The link works once, for 10 minutes, without a login. The answer has the `embed` to put in a note."
+      "description": "Returns a link that adds one picture or PDF to the vault's Attachments folder. Send the file to it as a multipart POST with the field `file`. The link works once, for 10 minutes, without a login. The answer has the `embed` to put in a note."
     }
   },
   "exceptions": {

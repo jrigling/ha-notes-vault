@@ -305,7 +305,7 @@ const buildDecorations = (view, resolveLink) => {
         continue;
       }
       const target = match[2].trim();
-      const resolved = resolveLink?.(target) || null;
+      const resolved = resolveLink?.(target, match[3]) || null;
       if (match[1] && resolved?.image) {
         // `|300` or `|300x200` after a picture is its size in Obsidian.
         const size = /^(\d+)(?:x\d+)?$/.exec((match[4] || "").trim());
@@ -320,7 +320,8 @@ const buildDecorations = (view, resolveLink) => {
       const label = match[4] || resolved?.label || fileName(target);
       decorations.push(
         Decoration.replace({
-          widget: new LinkWidget(match[1] ? `🖼 ${label}` : label, resolved?.href || null, {
+          widget: new LinkWidget(resolved?.pdf ? `📄 ${label}` : match[1] ? `🖼 ${label}` : label, resolved?.href || null, {
+            external: !!resolved?.pdf,
             unresolved: !resolved?.exists,
           }),
         }).range(start, end),
@@ -376,8 +377,8 @@ const renderInline = (text, resolveLink) => {
     return `\u0000${code.length - 1}\u0000`;
   });
   html = html
-    .replace(/\[\[([^\]|#^]+)(?:[#^][^\]|]*)?(?:\|([^\]]*))?\]\]/g, (_m, target, label) => {
-      const resolved = resolveLink?.(target.trim()) || null;
+    .replace(/!?\[\[([^\]|#^]+)([#^][^\]|]*)?(?:\|([^\]]*))?\]\]/g, (_m, target, page, label) => {
+      const resolved = resolveLink?.(target.trim(), page) || null;
       const shown = label || resolved?.label || fileName(target);
       const cls = `cm-np-link${resolved?.exists ? "" : " cm-np-unresolved"}`;
       return resolved?.href ? `<a class="${cls}" href="${resolved.href}">${shown}</a>` : `<span class="${cls}">${shown}</span>`;
@@ -640,7 +641,7 @@ const wikilinkCompletion = (listNotes) => async (context) => {
 /**
  * Create an editor in `parent`.
  *
- * `resolveLink(target)` returns `{href, label, exists}` for a wikilink target, or
+ * `resolveLink(target, page)` returns `{href, label, exists}` for a wikilink target, or
  * null. `listNotes()` resolves to `[{target, label, detail}]` for completion.
  * `onChange(text)` fires on every edit. `root` is the shadow root the editor lives
  * in, which CodeMirror needs to put its styles where they apply.

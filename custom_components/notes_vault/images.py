@@ -1,11 +1,11 @@
-"""Pictures embedded in notes, served to the Home Assistant frontend.
+"""Pictures and PDFs in notes, served to the Home Assistant frontend.
 
-Administrators add pictures with an upload, from the editor's photo button or by
+Administrators add files with an upload, from the editor's photo button or by
 pasting or dropping one in. Uploads go to one attachments folder, like Obsidian's.
 
-An assistant can't put a picture in an action call, so the `create_upload` action
-gives it a link to send one picture to. The link is the whole credential: it works
-once, for a few minutes, and can only add a picture, so no token has to be shared.
+An assistant can't put a file in an action call, so the `create_upload` action
+gives it a link to send one file to. The link is the whole credential: it works
+once, for a few minutes, and can only add a picture or PDF, so no token has to be shared.
 
 A browser can't put Home Assistant's token on an `<img>`, so each picture gets a
 signed URL, the way camera snapshots do. The URLs are handed out only alongside a
@@ -29,7 +29,12 @@ from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant, callback
 
 from .const import IMAGE_URL, UPLOAD_URL
-from .manager import IMAGE_SUFFIXES, NotesVault, loaded_manager
+from .manager import (
+    ATTACHMENT_SUFFIXES,
+    DOCUMENT_SUFFIXES,
+    NotesVault,
+    loaded_manager,
+)
 from .vault import NotFoundError, VaultError, safe_name
 
 #: How long a picture URL works. The note is fetched again when it's opened.
@@ -45,12 +50,13 @@ MAX_UPLOAD = 25 * 1024 * 1024
 #: How long a link from `create_upload` waits for its picture.
 TICKET_LIFETIME = timedelta(minutes=10)
 
-#: What an upload has to start with to be the picture its name says.
+#: What an upload has to start with to be a kind of file the vault takes.
 _MAGIC = (
     (b"\xff\xd8\xff", ".jpg"),
     (b"\x89PNG\r\n\x1a\n", ".png"),
     (b"GIF87a", ".gif"),
     (b"GIF89a", ".gif"),
+    (b"%PDF-", ".pdf"),
 )
 
 _HEADERS = {
@@ -58,6 +64,11 @@ _HEADERS = {
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "private, max-age=86400",
+}
+#: A PDF opens in its own tab. Browsers refuse to show one in a sandbox, and it needs
+#: none: it's always sent as a PDF, so nothing in it runs as part of Home Assistant.
+_DOCUMENT_HEADERS = {
+    k: v for k, v in _HEADERS.items() if k != "Content-Security-Policy"
 }
 
 
@@ -104,7 +115,7 @@ class NotesVaultImageView(HomeAssistantView):
         if not hmac.compare_digest(given, _key(manager, path)):
             return web.Response(status=403)
         suffix = path.rsplit(".", 1)[-1].lower() if "." in path else ""
-        if f".{suffix}" not in IMAGE_SUFFIXES:
+        if f".{suffix}" not in ATTACHMENT_SUFFIXES:
             return web.Response(status=404)
         try:
             info = await self.hass.async_add_executor_job(manager.vault.stat, path)
@@ -120,11 +131,14 @@ class NotesVaultImageView(HomeAssistantView):
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
         if suffix == "avif":
             ctype = "image/avif"
-        return web.Response(body=body, headers={**_HEADERS, hdrs.CONTENT_TYPE: ctype})
+        headers = _HEADERS
+        if f".{suffix}" in DOCUMENT_SUFFIXES:
+            headers, ctype = _DOCUMENT_HEADERS, "application/pdf"
+        return web.Response(body=body, headers={**headers, hdrs.CONTENT_TYPE: ctype})
 
 
-def _picture_suffix(head: bytes) -> str | None:
-    """Return the file extension a picture's first bytes say it is, if any."""
+def _upload_suffix(head: bytes) -> str | None:
+    """Return the file extension an upload's first bytes say it is, if any."""
     for magic, suffix in _MAGIC:
         if head.startswith(magic):
             return suffix
@@ -165,7 +179,7 @@ class _RefusedError(Exception):
 
 
 async def _store_upload(manager: NotesVault, request: web.Request) -> str:
-    """Take a multipart `file`, check it's a picture, and return where it's stored."""
+    """Take a multipart `file`, check what it is, and return where it's stored."""
     hass = manager.hass
     try:
         reader = await request.multipart()
@@ -181,10 +195,12 @@ async def _store_upload(manager: NotesVault, request: web.Request) -> str:
     while chunk := await field.read_chunk(64 * 1024):
         data.extend(chunk)
         if len(data) > MAX_UPLOAD:
-            raise _RefusedError(413, "That picture is too large")
-    suffix = _picture_suffix(bytes(data[:16]))
+            raise _RefusedError(413, "That file is too large")
+    suffix = _upload_suffix(bytes(data[:16]))
     if suffix is None:
-        raise _RefusedError(415, "That isn't a JPEG, PNG, GIF or WebP picture")
+        raise _RefusedError(
+            415, "That isn't a JPEG, PNG, GIF or WebP picture, or a PDF"
+        )
     # The name comes from the client: keep only what's safe as a file name.
     # Some clients percent-encode it.
     raw = unquote(field.filename or "Picture").replace("\\", "/").rsplit("/", 1)[-1]
@@ -197,7 +213,7 @@ async def _store_upload(manager: NotesVault, request: web.Request) -> str:
 
 
 class NotesVaultUploadView(HomeAssistantView):
-    """Save one uploaded picture in the attachments folder."""
+    """Save one uploaded picture or PDF in the attachments folder."""
 
     url = UPLOAD_URL
     name = "api:notes_vault:upload"
@@ -208,7 +224,7 @@ class NotesVaultUploadView(HomeAssistantView):
         self.hass = hass
 
     async def post(self, request: web.Request) -> web.Response:
-        """Take a multipart `file`, check it's a picture, and store it.
+        """Take a multipart `file`, check what it is, and store it.
 
         Returns the stored file's `name`, which is what an `![[...]]` embed uses,
         its vault `path`, and a `url` to show it with right away.
@@ -217,9 +233,7 @@ class NotesVaultUploadView(HomeAssistantView):
         if manager is None:
             return web.Response(status=404)
         if not request[KEY_HASS_USER].is_admin:
-            return web.Response(
-                status=403, text="Adding pictures needs an administrator"
-            )
+            return web.Response(status=403, text="Adding files needs an administrator")
         try:
             path = await _store_upload(manager, request)
         except _RefusedError as err:
@@ -230,7 +244,7 @@ class NotesVaultUploadView(HomeAssistantView):
 
 
 class NotesVaultTicketView(HomeAssistantView):
-    """Save the one picture a link from `create_upload` is for."""
+    """Save the one file a link from `create_upload` is for."""
 
     url = UPLOAD_URL + "/{ticket}"
     name = "api:notes_vault:upload_ticket"
@@ -242,7 +256,7 @@ class NotesVaultTicketView(HomeAssistantView):
         self.hass = hass
 
     async def post(self, request: web.Request, ticket: str) -> web.Response:
-        """Store the picture and return its vault `path` and the `embed` for a note."""
+        """Store the file and return its vault `path` and the `embed` for a note."""
         manager = loaded_manager(self.hass)
         if manager is None:
             return web.Response(status=404)

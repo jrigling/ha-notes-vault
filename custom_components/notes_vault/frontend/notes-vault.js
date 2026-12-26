@@ -67,6 +67,8 @@ const listNotes = (hass) => {
 const AUTOSAVE_MS = 1000;
 
 const UPLOAD_URL = "/api/notes_vault/upload";
+/** Where the server's signed URLs for pictures and PDFs start. */
+const FILE_URL = "/api/notes_vault/image/";
 /** Photos are scaled down to this many pixels on their long side before upload. */
 const MAX_PHOTO_SIDE = 2048;
 
@@ -129,6 +131,20 @@ const haHref = (ha) => {
   return null;
 };
 
+const isPdf = (target) => /\.pdf$/i.test(target.split("#")[0].trim());
+
+/** A PDF's URL, at the page the link asks for: `[[manual.pdf#page=3]]`. */
+const pdfUrl = (target, url) => {
+  const page = /#(page=\d+)/.exec(target)?.[1];
+  // The server's URL has the file name as it is, spaces and quotes included.
+  return encodeURI(url) + (page ? `#${page}` : "");
+};
+
+const pdfLink = (target, label, url) => {
+  const shown = (label || fileName(target.split("#")[0].trim())).replace(/[[\]]/g, "");
+  return `[📄 ${shown}](<${pdfUrl(target, url)}>)`;
+};
+
 /**
  * Obsidian wikilinks mean nothing to Home Assistant's Markdown renderer. The server
  * resolves each target to the note behind it, and for generated notes to the entity,
@@ -138,9 +154,11 @@ const haHref = (ha) => {
 const renderWikilinks = (text, links, { inPanel, canBrowse, images = {} }) =>
   text
     // A Markdown image of a vault file gets the signed URL the server made for it.
-    .replace(/!\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)([^)\n]*)\)/g, (m, alt, target) =>
-      images[target] ? `![${alt}](<${images[target]}>)` : m,
-    )
+    .replace(/!\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)([^)\n]*)\)/g, (m, alt, target) => {
+      if (!images[target]) return m;
+      const file = target.replace(/^<|>$/g, "");
+      return isPdf(file) ? pdfLink(file, alt, images[target]) : `![${alt}](<${images[target]}>)`;
+    })
     .replace(/!\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g, (_m, target, label) => {
       // An Obsidian Base only renders in Obsidian: say what's there instead.
       const base = /^(.*?)\.base(?:#(.+))?$/.exec(target.trim());
@@ -150,14 +168,16 @@ const renderWikilinks = (text, links, { inPanel, canBrowse, images = {} }) =>
       }
       // A picture. `|300` or `|300x200` after it is a size in Obsidian, not a caption.
       const url = images[target.split(/[#^]/)[0].trim()];
+      if (url && isPdf(target)) return pdfLink(target, label, url);
       if (url) {
         const alt = label && !/^\d+(x\d+)?$/.test(label.trim()) ? label : fileName(target);
         return `![${alt.replace(/[[\]]/g, "")}](<${url}>)`;
       }
       return `*${label || fileName(target)}*`;
     })
-    .replace(/\[\[([^\]|#^]+)(?:[#^][^\]|]*)?(?:\|([^\]]*))?\]\]/g, (_m, target, label) => {
+    .replace(/\[\[([^\]|#^]+)([#^][^\]|]*)?(?:\|([^\]]*))?\]\]/g, (_m, target, page = "", label) => {
       const shown = label || fileName(target);
+      if (isPdf(target) && images[target.trim()]) return pdfLink(target + page, label, images[target.trim()]);
       const link = links?.[target.trim()];
       let href = null;
       if (link && inPanel) href = `#notes-vault-path=${encodeURIComponent(link.path)}`;
@@ -440,7 +460,7 @@ class NotesVaultNote extends HTMLElement {
             parent: host,
             root: this.shadowRoot,
             doc: this._state.draft ?? "",
-            resolveLink: (target) => this._resolveLink(target),
+            resolveLink: (target, page) => this._resolveLink(target, page),
             listNotes: () => this._noteOptions(),
             onChange: (text) => this._changed(text),
             onFiles: (files) => this._uploadFiles(files),
@@ -475,9 +495,22 @@ class NotesVaultNote extends HTMLElement {
     input.click();
   }
 
-  /** Shrink each picture, upload it, and embed it where the cursor is. */
+  /** Ask for a PDF. On its own, so the photo button keeps offering the camera. */
+  _addPdf() {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "application/pdf,.pdf";
+    input.multiple = true;
+    input.addEventListener("change", () => this._uploadFiles([...input.files]));
+    input.click();
+  }
+
+  /** Upload each file, pictures shrunk first, and embed it where the cursor is. */
   async _uploadFiles(files) {
-    const pictures = files.filter((f) => f.type.startsWith("image/") || /\.(heic|heif)$/i.test(f.name));
+    const isPdfFile = (f) => f.type === "application/pdf" || isPdf(f.name);
+    const pictures = files.filter(
+      (f) => f.type.startsWith("image/") || /\.(heic|heif)$/i.test(f.name) || isPdfFile(f),
+    );
     if (!pictures.length || !this._editor) return;
     const stem = fileName(this._state.path) || "Photo";
     this._state.uploading = (this._state.uploading || 0) + pictures.length;
@@ -485,9 +518,10 @@ class NotesVaultNote extends HTMLElement {
     this._render();
     for (const file of pictures) {
       try {
-        const photo = await shrinkPhoto(file);
         const form = new FormData();
-        form.append("file", photo, `${stem} ${fileStamp()}.jpg`);
+        // A PDF keeps its own name, which usually says what it is. A photo's doesn't.
+        if (isPdfFile(file)) form.append("file", file, file.name);
+        else form.append("file", await shrinkPhoto(file), `${stem} ${fileStamp()}.jpg`);
         const resp = await this.hass.fetchWithAuth(UPLOAD_URL, { method: "POST", body: form });
         if (!resp.ok) throw new Error((await resp.text()) || resp.statusText);
         const { name, url } = await resp.json();
@@ -577,8 +611,12 @@ class NotesVaultNote extends HTMLElement {
   }
 
   /** Where a wikilink in the editor goes, and the name to show for it. */
-  _resolveLink(target) {
+  _resolveLink(target, page = "") {
     const image = this._state.images?.[target];
+    if (isPdf(target)) {
+      // One that isn't there is only shown as missing: a new note wouldn't replace it.
+      return { href: image ? pdfUrl(page, image) : null, exists: !!image, pdf: true };
+    }
     if (image) return { image, exists: true };
     const inPanel = this._variant === "panel";
     const known = this._state.links?.[target];
@@ -690,6 +728,11 @@ class NotesVaultNote extends HTMLElement {
       ev.preventDefault();
       ev.stopPropagation();
       this._fire("notes-vault-open", { path: decodeURIComponent(href.slice("#notes-vault-path=".length)) });
+    } else if (href.startsWith(FILE_URL)) {
+      // Left alone, Home Assistant would take it for one of its own pages.
+      ev.preventDefault();
+      ev.stopPropagation();
+      window.open(anchor.href, "_blank", "noopener");
     } else if (href.startsWith("/config/") || href.startsWith(`${PANEL_PATH}?`)) {
       // Close the more-info dialog if the note is in one, then go.
       ev.preventDefault();
@@ -781,11 +824,15 @@ class NotesVaultNote extends HTMLElement {
     dialog.open = true;
   }
 
-  /** The photo button, while the live-preview editor is up. */
+  /** The photo and PDF buttons, while the live-preview editor is up. */
   _photoButton() {
     const s = this._state;
     if (s.plain) return "";
-    return this._button("addPhoto", s.uploading ? "Adding photo…" : "Add photo", { disabled: !!s.uploading });
+    const disabled = !!s.uploading;
+    return (
+      this._button("addPhoto", disabled ? "Adding…" : "Add photo", { disabled }) +
+      this._button("addPdf", "Add PDF", { disabled })
+    );
   }
 
   _button(action, label, { appearance = "plain", variant, disabled = false } = {}) {

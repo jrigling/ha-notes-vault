@@ -206,6 +206,10 @@ _WIKILINK = re.compile(r"\[\[([^\]|#^]+)")
 IMAGE_SUFFIXES = frozenset(
     {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg"}
 )
+#: Documents a note can open, by file extension.
+DOCUMENT_SUFFIXES = frozenset({".pdf"})
+#: Every kind of file a note can bring a URL for.
+ATTACHMENT_SUFFIXES = IMAGE_SUFFIXES | DOCUMENT_SUFFIXES
 #: An Obsidian embed, `![[photo.jpg]]` or `![[photo.jpg|300]]`.
 _EMBED = re.compile(r"!\[\[([^\]|#^]+)")
 #: A Markdown image, `![alt](Attachments/photo.jpg)` or `![alt](<a photo.jpg>)`.
@@ -213,8 +217,13 @@ _MD_IMAGE = re.compile(r"!\[[^\]]*\]\(\s*(<[^>\n]+>|[^)\s]+)")
 
 
 def _image_targets(text: str) -> set[str]:
-    """Collect the image targets embedded in a note, as written in it."""
+    """Collect the pictures and PDFs a note embeds, and the PDFs it links to."""
     targets = {m.group(1).strip() for m in _EMBED.finditer(text)}
+    targets |= {
+        target
+        for m in _WIKILINK.finditer(text)
+        if (target := m.group(1).strip()).lower().endswith(tuple(DOCUMENT_SUFFIXES))
+    }
     for m in _MD_IMAGE.finditer(text):
         target = m.group(1)
         if "://" in target or target.startswith(("data:", "#")):
@@ -223,7 +232,7 @@ def _image_targets(text: str) -> set[str]:
     return {
         t
         for t in targets
-        if PurePosixPath(t.strip("<>")).suffix.lower() in IMAGE_SUFFIXES
+        if PurePosixPath(t.strip("<>")).suffix.lower() in ATTACHMENT_SUFFIXES
     }
 
 
@@ -1560,7 +1569,7 @@ class NotesVault:
         images = sorted(
             entry.path
             for entry in self.vault.walk()
-            if PurePosixPath(entry.path).suffix.lower() in IMAGE_SUFFIXES
+            if PurePosixPath(entry.path).suffix.lower() in ATTACHMENT_SUFFIXES
         )
         by_path = set(images)
         by_name: dict[str, list[str]] = {}
