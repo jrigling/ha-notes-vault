@@ -234,8 +234,9 @@ const STYLE = `
  * One clickable list row. Built from plain elements: Home Assistant's own list items
  * are internal and 2026.11 stopped registering `ha-list-item`.
  */
-const row = ({ attrs, icon, label, sub, active, indent = 0 }) => `
+const row = ({ attrs, icon, label, sub, active, chevron = "", indent = 0 }) => `
   <button type="button" class="row${active ? " active" : ""}" ${attrs}${indent ? ` style="padding-left: ${16 + indent * 20}px"` : ""}>
+    ${chevron ? `<ha-icon class="chevron" icon="${chevron}"></ha-icon>` : ""}
     ${icon ? `<ha-icon icon="${icon}"></ha-icon>` : ""}
     <span class="text"><span>${label}</span>${sub != null ? `<span class="sub">${sub}</span>` : ""}</span>
   </button>`;
@@ -1018,6 +1019,11 @@ const PANEL_STYLE = `
   .row .text { display: flex; flex-direction: column; min-width: 0; }
   .row .text > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row .sub { color: var(--secondary-text-color); font-size: var(--ha-font-size-s, 12px); }
+  .row .chevron { margin: 0 -8px 0 -4px; }
+  .folder-row { display: flex; align-items: stretch; }
+  .folder-row .row { flex: 1; min-width: 0; }
+  .more { flex: none; width: 48px; border: none; background: none; cursor: pointer; color: var(--secondary-text-color); }
+  .outdated ha-alert { margin: 8px 8px 0; }
 `;
 
 const parentOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
@@ -1057,9 +1063,11 @@ class NotesVaultPanel extends HTMLElement {
   }
 
   set narrow(narrow) {
+    if (this._narrow === narrow) return;
     this._narrow = narrow;
     this.toggleAttribute("narrow", !!narrow);
     this._renderNav();
+    this._renderList();
   }
 
   set route(route) {
@@ -1074,11 +1082,18 @@ class NotesVaultPanel extends HTMLElement {
   connectedCallback() {
     window.addEventListener("location-changed", this._onLocation);
     window.addEventListener("popstate", this._onLocation);
+    // Coming back to the app, or reconnecting after a restart.
+    this._onReturn = () => !document.hidden && this._hass && this._checkRelease();
+    document.addEventListener("visibilitychange", this._onReturn);
+    window.addEventListener("connection-status", this._onReturn);
+    if (this._hass) this._checkRelease();
   }
 
   disconnectedCallback() {
     window.removeEventListener("location-changed", this._onLocation);
     window.removeEventListener("popstate", this._onLocation);
+    document.removeEventListener("visibilitychange", this._onReturn);
+    window.removeEventListener("connection-status", this._onReturn);
   }
 
   _init() {
@@ -1095,6 +1110,7 @@ class NotesVaultPanel extends HTMLElement {
         </ha-icon-button>
         <div class="layout">
           <div class="sidebar">
+            <div class="outdated"></div>
             <ha-input-search appearance="outlined" placeholder="Search notes" with-clear></ha-input-search>
             <div class="list"></div>
           </div>
@@ -1120,6 +1136,19 @@ class NotesVaultPanel extends HTMLElement {
     this._renderNav();
     this._loadTree();
     this._syncFromUrl();
+    this._checkRelease();
+  }
+
+  /**
+   * Say so when Home Assistant has a newer release than this page. The phone app keeps
+   * a page open across updates and restarts, so it can run an old script for days.
+   */
+  async _checkRelease() {
+    const info = await this._hass.callWS({ type: "notes_vault/info" }).catch(() => null);
+    const outdated = info?.release && VERSION !== "unknown" && info.release !== VERSION;
+    this.shadowRoot.querySelector(".outdated").innerHTML = outdated
+      ? `<ha-alert alert-type="info">Notes Vault was updated.<ha-button slot="action" size="s" data-action="reloadPage">Reload</ha-button></ha-alert>`
+      : "";
   }
 
   // -- Navigation ----------------------------------------------------------------
@@ -1173,7 +1202,13 @@ class NotesVaultPanel extends HTMLElement {
       menu.hass = this._hass;
       menu.narrow = this._narrow;
     }
-    this.shadowRoot.querySelector(".layout")?.classList.toggle("showing-note", !!showBack);
+    const layout = this.shadowRoot.querySelector(".layout");
+    const list = this.shadowRoot.querySelector(".list");
+    // The tree loses its place while it's hidden, so it's put back on return.
+    const wasShowing = layout.classList.contains("showing-note");
+    if (showBack && !wasShowing) this._listScroll = list.scrollTop;
+    layout.classList.toggle("showing-note", !!showBack);
+    if (!showBack && wasShowing) list.scrollTop = this._listScroll || 0;
   }
 
   // -- Data ----------------------------------------------------------------------
@@ -1377,6 +1412,7 @@ class NotesVaultPanel extends HTMLElement {
     const action = path.find((el) => el.dataset?.action)?.dataset.action;
     const folder = path.find((el) => el.hasAttribute?.("data-folder"))?.dataset.folder;
     const file = path.find((el) => el.hasAttribute?.("data-file"))?.dataset.file;
+    const folderPage = path.find((el) => el.dataset?.folderPage)?.dataset.folderPage;
     if (action === "newNote") {
       this._openForm({
         title: "New note",
@@ -1424,6 +1460,10 @@ class NotesVaultPanel extends HTMLElement {
       this._renderNav();
     } else if (action === "back") {
       this._go({});
+    } else if (action === "reloadPage") {
+      location.reload();
+    } else if (folderPage) {
+      this._go({ folder: folderPage });
     } else if (folder !== undefined) {
       if (this._expanded.has(folder)) this._expanded.delete(folder);
       else this._expanded.add(folder);
@@ -1432,7 +1472,8 @@ class NotesVaultPanel extends HTMLElement {
       } catch (err) {
         // Private mode: the tree just won't remember.
       }
-      this._go({ folder });
+      if (this._narrow) this._renderList();
+      else this._go({ folder });
     } else if (file) {
       this._go({ path: file });
     }
@@ -1477,14 +1518,20 @@ class NotesVaultPanel extends HTMLElement {
     const rows = [];
     for (const full of folders) {
       const open = this._expanded.has(full);
+      const folderRow = row({
+        attrs: `data-folder="${escapeHtml(full)}" aria-expanded="${open}"`,
+        chevron: open ? "mdi:chevron-down" : "mdi:chevron-right",
+        icon: open ? "mdi:folder-open-outline" : "mdi:folder-outline",
+        label: escapeHtml(baseName(full)),
+        active: full === this._folder,
+        indent: depth,
+      });
+      // On a phone the tree and the folder's page can't show together, so a tap only
+      // opens and closes the folder, and its page has a button of its own.
       rows.push(
-        row({
-          attrs: `data-folder="${escapeHtml(full)}"`,
-          icon: open ? "mdi:folder-open-outline" : "mdi:folder-outline",
-          label: escapeHtml(baseName(full)),
-          active: full === this._folder,
-          indent: depth,
-        }),
+        this._narrow
+          ? `<div class="folder-row">${folderRow}<button type="button" class="more" data-folder-page="${escapeHtml(full)}" aria-label="${escapeHtml(`Options for ${baseName(full)}`)}"><ha-icon icon="mdi:dots-vertical"></ha-icon></button></div>`
+          : folderRow,
       );
       if (open) rows.push(...this._treeRows(full, depth + 1));
     }

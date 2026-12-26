@@ -10,8 +10,9 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.loader import async_get_loaded_integration
 
-from .const import CONF_WEBDAV, DAV_COLLECTION, DAV_URL
+from .const import CONF_WEBDAV, DAV_COLLECTION, DAV_URL, DOMAIN
 from .images import async_image_urls
 from .manager import DocKey, LockedFolderError, NotesVault, loaded_manager
 from .vault import ConflictError, StaleError, VaultError
@@ -121,6 +122,8 @@ def ws_info(
         msg["id"],
         {
             "loaded": manager is not None,
+            # A page still running an older script offers to reload.
+            "release": str(async_get_loaded_integration(hass, DOMAIN).version),
             "can_edit": connection.user.is_admin,
             "webdav_url": f"{DAV_URL}/{DAV_COLLECTION}"
             if manager and manager.options[CONF_WEBDAV]

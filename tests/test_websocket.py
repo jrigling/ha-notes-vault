@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from homeassistant.core import HomeAssistant
@@ -160,3 +161,14 @@ async def test_generated_folders_are_locked(
     ):
         await ws.send_json_auto_id(msg)
         assert (await ws.receive_json())["error"]["code"] == "locked", msg
+
+
+async def test_info_names_the_running_release(
+    hass: HomeAssistant, manager: NotesVault, hass_ws_client
+) -> None:
+    """The script compares it with its own, to offer a reload after an update."""
+    manifest = Path("custom_components/notes_vault/manifest.json").read_text()
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": "notes_vault/info"})
+    info = (await client.receive_json())["result"]
+    assert info["release"] == json.loads(manifest)["version"]

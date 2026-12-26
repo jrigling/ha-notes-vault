@@ -288,6 +288,23 @@ const buildDecorations = (view, resolveLink) => {
             );
             return false;
           }
+          // A bare address, `https://...`, or one in angle brackets.
+          case "Autolink":
+          case "URL": {
+            const parent = node.node.parent?.name;
+            if (isActive(node.from) || parent === "Link" || parent === "Image") return;
+            const shown = doc.sliceString(node.from, node.to).replace(/^<|>$/g, "");
+            const href = /^[a-z][a-z0-9+.-]*:/i.test(shown)
+              ? shown
+              : shown.includes("@")
+                ? `mailto:${shown}`
+                : `https://${shown}`;
+            if (!/^(https?|mailto|tel):/i.test(href)) return;
+            decorations.push(
+              Decoration.replace({ widget: new LinkWidget(shown, href, { external: true }) }).range(node.from, node.to),
+            );
+            return false;
+          }
           default:
             return undefined;
         }
